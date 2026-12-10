@@ -228,6 +228,15 @@ object InputProcessing {
               mkTermApp(intermediate, convertedRight)
             } else {
               convertedLeft match {
+                case leo.datastructures.Term.Symbol(id) if implicitlyTypedTH1Constants.contains(id) && !isTypeExpression(sig)(right, typeVars) =>
+                  // Special case 3 (TH0 compliance): !!, ??, @@+ and @@- applied to a term, as in (!! @ (^ [X: t]: p)).
+                  // The type argument is not given by the user; it is the domain of the argument's type.
+                  // With an explicit type argument, as in (!! @ t @ (^ [X: t]: p)), the standard case below applies.
+                  val convertedRight = convertTHFFormula0(sig)(right, termVars, typeVars, vars)
+                  if (!convertedRight.ty.isFunType) throw new SZSException(SZS_TypeError, s"Argument '${right.pretty}' of " +
+                    s"'${left.pretty}' is not of function type.")
+                  val intermediate = mkTypeApp(convertedLeft, convertedRight.ty._funDomainType)
+                  mkTermApp(intermediate, convertedRight)
                 case leo.datastructures.Term.Symbol(id) if adHocPolymorphicArithmeticConstants.contains(id) =>
                   // AdHoc polymorphic case for arithmetic constants, applied with @
                   val convertedRight = convertTHFFormula0(sig)(right, termVars, typeVars, vars)
@@ -525,6 +534,25 @@ object InputProcessing {
       case TPTP.THF.@@+ => choice
       case TPTP.THF.@@- => desc
       case TPTP.THF.@= => =====
+    }
+  }
+
+  /** The TH1 defined constants !!, ??, @@+ and @@- : in TH0 they are applied to a term without a type argument. */
+  private lazy val implicitlyTypedTH1Constants: Set[Signature.Key] = {
+    import leo.modules.HOLSignature.{Forall, Exists, Choice, Description}
+    Set(Forall.key, Exists.key, Choice.key, Description.key)
+  }
+
+  /** Whether `expr` is a type expression (as opposed to a term): a type variable in scope, a type or type constructor
+    * of the signature (possibly applied), or a function, product or sum type. */
+  private final def isTypeExpression(sig: Signature)(expr: TPTP.THF.Formula, typeVars: Seq[String]): Boolean = {
+    import TPTP.THF.{FunctionTerm, Variable, BinaryFormula, App, FunTyConstructor, ProductTyConstructor, SumTyConstructor}
+    expr match {
+      case FunctionTerm(f, Seq()) => f == "$tType" || (sig.exists(f) && sig(f).isTypeConstructor)
+      case Variable(name) => typeVars.contains(name)
+      case BinaryFormula(FunTyConstructor | ProductTyConstructor | SumTyConstructor, _, _) => true
+      case BinaryFormula(App, left, _) => isTypeExpression(sig)(left, typeVars)
+      case _ => false
     }
   }
 
