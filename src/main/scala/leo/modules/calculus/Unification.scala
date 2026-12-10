@@ -234,8 +234,12 @@ object HuetsPreUnification extends Unification {
               (true, flexRigid, flexFlex, solved, solvedTy) // fail
             else {
               assert(flexrigid(head0, abstractionCount))
-              detExhaust(unprocessed.tail, (left, right, abstractionCount) +: flexRigid, flexFlex,
-                solved, solvedTy)
+              if (occursCheckFails(leftBody, rightBody, abstractionCount)) {
+                leo.Out.finest("Occurs check failed")
+                (true, flexRigid, flexFlex, solved, solvedTy) // fail
+              } else
+                detExhaust(unprocessed.tail, (left, right, abstractionCount) +: flexRigid, flexFlex,
+                  solved, solvedTy)
             }
           }
         }
@@ -405,6 +409,46 @@ object HuetsPreUnification extends Unification {
   /////////////////////////////////////
   // Internal utility functions
   /////////////////////////////////////
+  /**
+    * Occurs check for a flex-rigid equation whose flexible side is a free variable `X` without arguments
+    * (the bodies are taken below `depth` abstractions). The equation has no solution if `X` occurs in the
+    * rigid side on a rigid path, i.e. every head on the way down from the root to the occurrence is a
+    * constant or a variable bound in the term (as in `X = f (g X)`): an instance of the rigid side
+    * contains the instance of `X` as a proper subterm. An occurrence below a free variable, or one of
+    * `X` applied to arguments, proves nothing (`X = F X` and `X = ^y. y (X ^z. a)` have solutions),
+    * so the check looks only for bare occurrences of `X` and does not descend below free variables.
+    * Without the check, Huet's procedure imitates on such an equation until the depth bound.
+    */
+  protected[calculus] final def occursCheckFails(leftBody: Term, rightBody: Term, depth: Int): Boolean = {
+    import leo.datastructures.Term.Bound
+    val (flexBody, rigidBody) = if (isFlexible(leftBody, depth)) (leftBody, rightBody) else (rightBody, leftBody)
+    flexBody match {
+      case Bound(_, idx) if idx > depth => occursRigidly(idx, depth, rigidBody)
+      case _ => false
+    }
+  }
+
+  /** Whether the free variable with index `x` occurs bare in `t` on a rigid path; `depth` is the number
+    * of abstractions in scope, so a head `Bound(_, j)` with `j > depth` is a free variable. */
+  private final def occursRigidly(x: Int, depth: Int, t: Term): Boolean = {
+    import leo.datastructures.Term.{Bound, Symbol, :::>, ∙}
+    t match {
+      case Bound(_, idx) => idx == x
+      case _ :::> body => occursRigidly(x + 1, depth + 1, body)
+      case hd ∙ args =>
+        val rigidHead = hd match {
+          case Bound(_, idx) => idx <= depth
+          case Symbol(_) => true
+          case _ => false // a redex or anything else: no claim
+        }
+        rigidHead && args.exists {
+          case Left(arg) => occursRigidly(x, depth, arg)
+          case Right(_) => false
+        }
+      case _ => false
+    }
+  }
+
   @inline protected[calculus] final def flexflex(e: UEq, depth: Int): Boolean = isFlexible(e._1, depth) && isFlexible(e._2, depth)
   @inline protected[calculus] final def flexrigid(e: UEq, depth: Int): Boolean = (isFlexible(e._1, depth) && !isFlexible(e._2, depth)) || (!isFlexible(e._1, depth) && isFlexible(e._2, depth))
   @inline protected[calculus] final def rigidrigid(e: UEq, depth: Int): Boolean = !isFlexible(e._1, depth) && !isFlexible(e._2, depth)
