@@ -13,7 +13,7 @@ Usage: leo3 problem [option ...]
 ```
 The above example assumes that `leo3` can be found in your `$PATH`. This will be assumed in
 the remainder of this document. If this is not the case, consider adding `leo3` to your `$PATH`
-or just replace every occurence of `leo3` in the following examples with the respective quantified path.
+or just replace every occurrence of `leo3` in the following examples with the respective quantified path.
 
 For using Leo-III to solve a problem `/path/to/someproblem.p`, just give the problem file as the first argument:
 ```Shell
