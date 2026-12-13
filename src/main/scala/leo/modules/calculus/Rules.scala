@@ -174,32 +174,26 @@ object FlexFlexUni extends CalculusRule {
   final def canApply(cl: Clause): Boolean = Clause.effectivelyEmpty(cl)
 
   final def apply(cl: Clause): (Clause, Subst) = {
+    assert(canApply(cl), "Expected an effectively empty clause")
     val variableGenerator = calculus.freshVarGen(cl)
-    val freshVar = variableGenerator.apply(HOLSignature.i) // the result to project everything on.
+    val freshResults = scala.collection.mutable.Map.empty[Type, Term]
     var substMap: Map[Int, Term] = Map.empty
-    val lits = cl.lits.iterator
-    while (lits.hasNext) {
-      val lit = lits.next()
-      val (left,right) = (lit.left, lit.right)
-      (left,right) match {
-        case (TermApp(Bound(_,idxLeft), argsLeft), TermApp(Bound(_,idxRight), argsRight)) =>
-          // this is idxLeft_tyleft(argsleft) =? idxRight_tyright(argsRight)
-          // we want substitutions: idxLeft -> lambda (argsleft.size). freshVar,
-          //                        idxRight -> lambda (argsRight.size). freshVar
-          if (!substMap.contains(idxLeft)) {
-            val leftBindingTarget: Term = Term.mkTermAbs(argsLeft.map(_.ty), freshVar.lift(argsLeft.size))
-            substMap = substMap + (idxLeft -> leftBindingTarget)
+    cl.lits.foreach { lit =>
+      (lit.left.etaContract, lit.right.etaContract) match {
+        case (TermApp(Bound(leftTy, idxLeft), _), TermApp(Bound(rightTy, idxRight), _)) =>
+          Seq((idxLeft, leftTy), (idxRight, rightTy)).foreach { case (index, headTy) =>
+            if (!substMap.contains(index)) {
+              // Fully constant functions also agree at partially applied occurrences.
+              val (argumentTypes, resultType) = headTy.splitFunParamTypes
+              val result = freshResults.getOrElseUpdate(resultType, variableGenerator(resultType))
+              substMap += index -> Term.mkTermAbs(argumentTypes, result.lift(argumentTypes.size))
+            }
           }
-          if (!substMap.contains(idxRight)) {
-            val rightBindingTarget: Term = Term.mkTermAbs(argsRight.map(_.ty), freshVar.lift(argsRight.size))
-            substMap = substMap + (idxLeft -> rightBindingTarget)
-          }
-        case _ =>  // Nothing to do, cannot be applied
+        case _ => throw new IllegalArgumentException("Expected eta-contractible flex-headed applications")
       }
     }
     val subst = Subst.fromMap(substMap)
-    val resultClause = cl.substitute(subst)
-    (resultClause, subst)
+    (cl.substitute(subst), subst)
   }
 }
 

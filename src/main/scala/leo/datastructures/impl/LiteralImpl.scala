@@ -77,7 +77,14 @@ object LiteralImpl {
     /** Returns true iff the literal is an unification constraint. */
     @inline def uni: Boolean = !polarity
     /** Returns true iff the literal is a flex-flex unification constraint, */
-    @inline def flexflex: Boolean = uni && left.flexHead && right.flexHead
+    @inline def flexflex: Boolean = uni && {
+      // Genuine leading abstractions require ordinary functional extensionality first.
+      def flexibleApplication(term: Term): Boolean = term.etaContract match {
+        case Term.TermApp(Term.Bound(_, _), _) => true
+        case _ => false
+      }
+      flexibleApplication(left) && flexibleApplication(right)
+    }
     /** Returns true iff the literal has a flexible head. */
     @inline val flexHead: Boolean = false
 
