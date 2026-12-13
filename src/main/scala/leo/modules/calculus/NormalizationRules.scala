@@ -76,6 +76,12 @@ object PolaritySwitch extends CalculusRule {
 /**
   * Created by mwisnie on 11.04.16.
   */
+/** One contextual term or type witness elimination. */
+object CnfSkolem extends CalculusRule {
+  final val name: String = "skolemize"
+  final val inferenceStatus = SZS_EquiSatisfiable
+}
+
 object CnfConj extends CalculusRule{
   final val name: String = "cnfConj"
   final val inferenceStatus = SZS_Theorem
@@ -171,81 +177,437 @@ object  StepCNF extends CalculusRule {
   }
 }
 
+/**
+  * Shared clausification core for FullCNF and RenameCNF.
+  *
+  * Rather than immediately flattening all recursive results into final clauses,
+  * retain fragments preserving conjunctions, disjunctions and quantifier or
+  * renaming boundaries. A reconstruction pass uses these fragments to emit
+  * intermediate CNF and Skolemization steps, and to project exposed conjunctions
+  * before continuing each branch independently.
+  */
+object CoreCNF {
+  type FVs = Seq[(Int, Type)]
+  type TyFVS = Seq[Int]
+  final case class RenamingConfig(
+                                   cashExtracts: mutable.Map[Term, (Term, Boolean, Boolean)],
+                                   threshold: Int
+                                 )
+
+  sealed trait CnfFragment
+  // Collection of fully clausified literals with no pending operations
+  final case class Ready(clauses: Seq[Seq[Literal]]) extends CnfFragment
+  // Retain the immediate children before their recursive clausification to allow intermediate projection.
+  final case class Append(left: CnfFragment, right: CnfFragment,
+                          before: Option[(Literal, Literal)] = None) extends CnfFragment
+  // Pending multiplication
+  final case class Product(left: CnfFragment, right: CnfFragment) extends CnfFragment
+
+  // Retain information necessary for the reconstruction of intermediate Skolemization steps.
+  sealed trait SkolemData
+  final case class TermSkolemData(skolem: Term) extends SkolemData
+  final case class TypeSkolemData(skolem: Type, tyFVs: TyFVS) extends SkolemData
+  final case class Skolemized(
+    before: Literal,
+    after: Literal,
+    data: SkolemData,
+    body: CnfFragment
+  ) extends CnfFragment
+
+  final case class Renamed(before: Literal,
+                           after: CnfFragment,
+                          ) extends CnfFragment
+
+  final case class MovedQuant(before: Literal,
+                              after: Literal,
+                              body: CnfFragment) extends CnfFragment
+
+  /** Eagerly multiply if neither branch has pending events, form a Product otherwise */
+  private[calculus] final def multiplyDelayed(left: CnfFragment, right: CnfFragment): CnfFragment =
+    (left, right) match {
+      case (Ready(xs), Ready(ys)) => Ready(multiply(xs, ys))
+      case _ => Product(left, right)
+    }
+
+  private[calculus] def apply(vargen: FreshVarGen, renaming: Option[RenamingConfig],
+                              cl: Clause)(implicit sig: Signature): CnfResolution =
+    reconstructCnf(cl, buildFragment(vargen, renaming, cl.lits))
+
+  /** Process individual literals into a CnfFragment */
+  private[calculus] def buildFragment(vargen: FreshVarGen, renaming: Option[RenamingConfig],
+                                      lits: Seq[Literal])(implicit sig: Signature): CnfFragment = {
+    val it = lits.iterator
+    if (!it.hasNext) Ready(Seq(Seq.empty))
+    else {
+      var acc = apply0(vargen.existingVars, vargen.existingTyVars, vargen, renaming, it.next())
+      while (it.hasNext) {
+        val next = apply0(vargen.existingVars, vargen.existingTyVars, vargen, renaming, it.next())
+        acc = multiplyDelayed(acc, next)
+      }
+      acc
+    }
+  }
+
+  @inline
+  final private[calculus] def apply0(fvs: FVs, tyFVs: TyFVS, vargen: leo.modules.calculus.FreshVarGen, renaming: Option[RenamingConfig], l: Literal)(implicit sig: Signature): CnfFragment = if (!l.equational) {
+    renaming match {
+      case Some(config) if FormulaRenaming.canApply(l, config.threshold) =>
+        val (replLit, defl1, defl2) = FormulaRenaming.apply(l, config.cashExtracts)
+        if (defl1 == null && defl2 == null) {
+          Renamed(l, apply0(fvs, tyFVs, vargen, renaming, replLit))
+        } else {
+          assert(defl1 != null && defl2 != null, "Non consistent definition returend in formula renaming.")
+          Renamed(l, Append(apply0(fvs, tyFVs, vargen, renaming, replLit),
+            multiplyDelayed(apply0(fvs, tyFVs, vargen, renaming, defl1),
+              apply0(fvs, tyFVs, vargen, renaming, defl2)),
+            Some((replLit, Literal(|||(Literal.asTerm(defl1), Literal.asTerm(defl2)), true)))))
+        }
+      case _ =>
+        def append(left: Literal, right: Literal): CnfFragment =
+          Append(apply0(fvs, tyFVs, vargen, renaming, left),
+            apply0(fvs, tyFVs, vargen, renaming, right), Some((left, right)))
+
+        l.left match {
+          // Boolean identities, distributivity, etc.
+          case Not(t) => apply0(fvs, tyFVs, vargen, renaming, Literal(t, !l.polarity))
+          case &(lt, rt) if l.polarity => append(Literal(lt, true), Literal(rt, true))
+          case &(lt, rt) if !l.polarity => multiplyDelayed(apply0(fvs, tyFVs, vargen, renaming, Literal(lt, false)), apply0(fvs, tyFVs, vargen, renaming, Literal(rt, false)))
+          case |||(lt, rt) if l.polarity => multiplyDelayed(apply0(fvs, tyFVs, vargen, renaming, Literal(lt, true)), apply0(fvs, tyFVs, vargen, renaming, Literal(rt, true)))
+          case |||(lt, rt) if !l.polarity => append(Literal(lt, false), Literal(rt, false))
+          case Impl(lt, rt) if l.polarity => multiplyDelayed(apply0(fvs, tyFVs, vargen, renaming, Literal(lt, false)), apply0(fvs, tyFVs, vargen, renaming, Literal(rt, true)))
+          case Impl(lt, rt) if !l.polarity => append(Literal(lt, true), Literal(rt, false))
+          // Quantifier handling
+          case Forall(a@(ty :::> t)) if l.polarity =>
+              val v = vargen.next(ty)
+              val litAfter = Literal(Term.mkTermApp(a, Term.mkBound(v._2, v._1)).betaNormalize.etaExpand, true)
+              val next = apply0(v +: fvs, tyFVs, vargen, renaming, litAfter)
+              MovedQuant(l, litAfter, next)
+          case Forall(a@(ty :::> t)) if !l.polarity =>
+            val sko = leo.modules.calculus.skTermDefined(a, fvs, tyFVs, true)
+            val data = TermSkolemData(sko)
+            val litAfter = Literal(Term.mkTermApp(a, sko).betaNormalize.etaExpand, false)
+            val next = apply0(fvs, tyFVs, vargen, renaming, litAfter)
+            Skolemized(l, litAfter, data, next)
+          case Exists(a@(ty :::> t)) if l.polarity =>
+            val sko = leo.modules.calculus.skTermDefined(a, fvs, tyFVs, false)
+            val data = TermSkolemData(sko)
+            val litAfter = Literal(Term.mkTermApp(a, sko).betaNormalize.etaExpand, true)
+            val next = apply0(fvs, tyFVs, vargen, renaming, litAfter)
+            Skolemized(l, litAfter, data, next)
+          case Exists(a@(ty :::> t)) if !l.polarity =>
+              val v = vargen.next(ty)
+              val litAfter = Literal(Term.mkTermApp(a, Term.mkBound(v._2, v._1)).betaNormalize.etaExpand, false)
+              val next = apply0(v +: fvs, tyFVs, vargen, renaming, litAfter)
+              MovedQuant(l, litAfter, next)
+          case TyForall(a@TypeLambda(t)) if l.polarity =>
+            val ty = vargen.next()
+            val litAfter = Literal(Term.mkTypeApp(a, Type.mkVarType(ty)).betaNormalize.etaExpand, true)
+            val next = apply0(fvs, ty +: tyFVs, vargen, renaming, litAfter)
+            MovedQuant(l, litAfter, next)
+          case TyForall(a@TypeLambda(t)) if !l.polarity =>
+            val sko = leo.modules.calculus.skType(tyFVs)
+            val data = TypeSkolemData(sko,tyFVs)
+            val litAfter = Literal(Term.mkTypeApp(a, sko).betaNormalize.etaExpand, false)
+            val next = apply0(fvs, tyFVs, vargen, renaming, litAfter)
+            Skolemized(l, litAfter, data, next)
+
+          case _ => Ready(Seq(Seq(l)))
+        }
+    }
+  } else {
+    Ready(Seq(Seq(l)))
+  }
+
+  private[calculus] final def multiply[A](l: Seq[Seq[A]], r: Seq[Seq[A]]): Seq[Seq[A]] = {
+    var acc: Seq[Seq[A]] = Vector()
+    val itl = l.iterator
+    while (itl.hasNext) {
+      val llist = itl.next()
+      val itr = r.iterator
+      while (itr.hasNext) {
+        val rlist = itr.next()
+        acc = acc :+ (llist ++ rlist)
+      }
+    }
+    acc
+  }
+
+  // The different operations represented in the proof certificates.
+  // Retain parentage information during construction of standalone intermediate steps.
+  // References are 0 for the input and 1-based indices into the ordered step list.
+  sealed trait CnfStep {
+    def after: Clause
+    def parent: Int
+  }
+  final case class Projection(after: Clause, parent: Int, index: Int, count: Int) extends CnfStep
+  final case class Skolemization(after: Clause, parent: Int, data: SkolemData,
+                                position: ClausePosition) extends CnfStep
+  // CnfSegment groups the remaining operation not represented by standalone steps.
+  final case class CnfSegment(after: Clause, parent: Int) extends CnfStep
+
+  // resulting clauses of a CNF application, along with the relevant intermediate steps and dependencies
+  final case class CnfResolution(clauses: Seq[Clause], steps: Seq[CnfStep], clauseParents: Seq[Int])
+
+  private sealed trait CnfAction
+  private case object Generalize extends CnfAction
+  private final case class Skolemize(data: SkolemData) extends CnfAction
+  private case object Rename extends CnfAction
+
+  private final case class NextCnfEvent(afterFormula: Term,
+                                        remainingFragment: CnfFragment,
+                                        position: Position,
+                                        action: CnfAction)
+
+  /**
+    * Reconstruct the clausification derivation from the input clause and its
+    * retained fragments, recording CNF and Skolemization steps and projecting
+    * exposed conjunctions before continuing each branch independently.
+    *
+    * @param input The original formula being clausified
+    * @param delayedCNF The trace of the performed clausification
+    */
+  final def reconstructCnf(input: Clause, delayedCNF: CnfFragment): CnfResolution = {
+    val steps = mutable.ArrayBuffer.empty[CnfStep]
+    val clauses = Vector.newBuilder[Clause]
+    val clauseParents = Vector.newBuilder[Int]
+
+    def emit(step: CnfStep): Int = {
+      steps += step
+      steps.size
+    }
+
+    def collectConjuncts(fragment: CnfFragment, before: Option[Literal] = None): Seq[(CnfFragment, Option[Literal])] = fragment match {
+      // Summarize adjacent conjunction-producing operations, stopping at disjunctions and quantifier/renaming markers.
+      case Append(left, right, Some((beforeLeft, beforeRight))) =>
+        collectConjuncts(left, Some(beforeLeft)) ++ collectConjuncts(right, Some(beforeRight))
+      case Append(left, right, None) if before.isEmpty => collectConjuncts(left) ++ collectConjuncts(right)
+      case Ready(cs) if before.isEmpty && cs.size > 1 => cs.map(c => (Ready(Seq(c)), None))
+      case _ => Vector((fragment, before))
+    }
+
+    def reconstruct(initial: Clause, initialFragment: CnfFragment, initialParent: Int): Unit = {
+      var currentClause = initial
+      var parent = initialParent
+      var fragment = initialFragment
+
+      /** If the currentClause differs from the given clause, emit a CNFStep and set the given clause as currentClause */
+      def finishSegment(after: Clause): Unit = {
+        if (currentClause != after) {
+          parent = emit(CnfSegment(after, parent))
+          currentClause = after
+        }
+      }
+
+      while (true) {
+        val parts = collectConjuncts(fragment)
+
+        // if we encounter top-level conjunctions, prepare for the emission of a projection-step
+        if (parts.size > 1) {
+          val children = parts.map {
+            case (_, Some(before)) => Clause(before)
+            case (Ready(Seq(lits)), None) => Clause(lits)
+            case (part, None) => Clause(Literal(pendingFormula(part), true))
+          }
+          // Canonicalize the conjunction before applying the existing indexed selection.
+          val conjunction = Clause(Literal(conjunctionOf(children.map(c =>
+            disjunctionOf(c.lits.map(Literal.asTerm(_))))), true))
+          finishSegment(conjunction)
+          val conjunctionParent = parent
+          parts.zip(children).zipWithIndex.foreach { case (((part, _), child), index) =>
+            // emit the projection step
+            val selected = emit(Projection(child, conjunctionParent, index, parts.size))
+            // continue processing each branch individually
+            reconstruct(child, part, selected)
+          }
+          return
+        }
+
+        val (beforeFormula, consumed, next) = extractNext(fragment)
+        next match {
+          case Some(event) =>
+            event.action match {
+              // No new substep needed in TSTP certificates
+              case Rename | Generalize => ()
+              case Skolemize(data) =>
+                val eventBefore = Clause(Literal(beforeFormula, true))
+                val eventAfter = Clause(Literal(event.afterFormula, true))
+                finishSegment(eventBefore)
+                val position = ClausePosition(currentClause, 0, Literal.leftSide, event.position)
+                parent = emit(Skolemization(eventAfter, parent, data, position))
+                currentClause = eventAfter
+            }
+            fragment = event.remainingFragment
+
+          case None =>
+            val finalLiterals = flatten(consumed)
+            val finalClauses = finalLiterals.map(lits => Clause(lits))
+            if (!(finalClauses.size == 1 && finalClauses.head == currentClause))
+              finishSegment(Clause(Literal(formulaOf(finalLiterals), true)))
+            if (finalClauses.size > 1) {
+              // Distribution exposes its conjuncts only after the Boolean segment.
+              fragment = Ready(finalLiterals)
+            } else {
+              clauses ++= finalClauses
+              clauseParents ++= finalClauses.map(_ => parent)
+              return
+            }
+        }
+      }
+    }
+
+    reconstruct(input, delayedCNF, 0)
+    CnfResolution(clauses.result(), steps.toVector, clauseParents.result())
+  }
+
+  /**
+    *  Stop at the next renaming or quantifier event.
+    *  Complete before/after contexts and event positions are assembled on the return path.
+    *  TODO: Cache context and apply only to unprocessed sub-fragments
+    */
+  private def extractNext(fragment: CnfFragment): (Term, CnfFragment, Option[NextCnfEvent]) = {
+
+    /** Extract events occurring under binary operators (giving priority to the left branch) and rebuild the
+      * conntext around the resolved event afterward */
+    def extractBinary(left: CnfFragment, right: CnfFragment,
+                      connective: (Term, Term) => Term,
+                      rebuild: (CnfFragment, CnfFragment) => CnfFragment): (Term, CnfFragment, Option[NextCnfEvent]) = {
+      val (leftFormula, consumedLeft, leftEvent) = extractNext(left)
+      leftEvent match {
+        case Some(event) =>
+          val rightFormula = pendingFormula(right)
+          (connective(leftFormula, rightFormula), rebuild(consumedLeft, right), Some(event.copy(
+            afterFormula = connective(event.afterFormula, rightFormula),
+            remainingFragment = rebuild(event.remainingFragment, right),
+            position = event.position.preprendArgPos(1)
+          )))
+        case None =>
+          val (rightFormula, consumedRight, rightEvent) = extractNext(right)
+          (connective(leftFormula, rightFormula), rebuild(consumedLeft, consumedRight), rightEvent.map(event => event.copy(
+            afterFormula = connective(leftFormula, event.afterFormula),
+            remainingFragment = rebuild(consumedLeft, event.remainingFragment),
+            position = event.position.preprendArgPos(2)
+          )))
+      }
+    }
+
+    fragment match {
+      // No pending operations left.
+      case Ready(clauses) => (formulaOf(clauses), fragment, None)
+      // Top level events
+      case Skolemized(before, after, data, body) =>
+        val binderPath = if (before.polarity) Position.root else Position.root.argPos(1)
+        (Literal.asTerm(before), fragment,
+          Some(NextCnfEvent(Literal.asTerm(after), body, binderPath, Skolemize(data))))
+      case Renamed(before, after) =>
+        (Literal.asTerm(before), fragment,
+          Some(NextCnfEvent(pendingFormula(after), after, Position.root, Rename)))
+      case MovedQuant(before, after, body) =>
+        val binderPath = if (before.polarity) Position.root else Position.root.argPos(1)
+        (Literal.asTerm(before), fragment,
+          Some(NextCnfEvent(Literal.asTerm(after), body, binderPath, Generalize)))
+      // No top-level event, traverse into branches of binary connectives
+      case Append(left, right, _) =>
+        extractBinary(left, right, &, (l, r) => Append(l, r))
+      case Product(left, right) =>
+        extractBinary(left, right, |||, Product.apply)
+    }
+  }
+
+  // Use a right-associated conjunction so projection indices have a stable order.
+  private[calculus] def conjunctionOf(terms: Seq[Term]): Term = terms match {
+    case Seq() => LitTrue()
+    case _ => terms.reduceRight((left, right) => &(left, right))
+  }
+
+  // Reconstruct each clause as a right-associated disjunction.
+  private[calculus] def disjunctionOf(terms: Seq[Term]): Term = terms match {
+    case Seq() => LitFalse()
+    case _ => terms.reduceRight((left, right) => |||(left, right))
+  }
+
+  private def formulaOf(clauses: Seq[Seq[Literal]]): Term = {
+    conjunctionOf(clauses.map(lits => disjunctionOf(lits.map(Literal.asTerm))))
+  }
+
+  /** Flatten the pending CnfFragment into a Term, using the before states of any pending operation. */
+  private def pendingFormula(fragment: CnfFragment): Term = {
+    fragment match {
+      case Ready(clauses) => formulaOf(clauses)
+      case Append(_, _, Some((left, right))) => &(Literal.asTerm(left), Literal.asTerm(right))
+      case Append(left, right, None) => &(pendingFormula(left), pendingFormula(right))
+      case Product(left, right) => |||(pendingFormula(left), pendingFormula(right))
+      case Skolemized(before, _, _, _) => Literal.asTerm(before)
+      case Renamed(before, _) => Literal.asTerm(before)
+      case MovedQuant(before, _, _) => Literal.asTerm(before)
+    }
+  }
+
+  /** Flattening of CnfFragments with no remaining unresolved Skolemized Events*/
+  private def flatten(fragment: CnfFragment): Seq[Seq[Literal]] = {
+    fragment match {
+      case Ready(clauses) => clauses
+      case Append(left, right, _) => flatten(left) ++ flatten(right)
+      case Product(left, right) => multiply(flatten(left), flatten(right))
+      case Skolemized(_, _, _, _) =>
+        throw new IllegalStateException("Cannot flatten a CNF fragment with an unconsumed Skolemization marker.")
+      case Renamed(_, after) => flatten(after)
+      case MovedQuant(_, _, body) => flatten(body)
+    }
+  }
+
+  /** Flattening of CnfFragments ignoring unresolved Skolemized Events*/
+  private[calculus] def flattenIgnoringEvents(fragment: CnfFragment): Seq[Seq[Literal]] = fragment match {
+    case Ready(clauses) => clauses
+    case Append(left, right, _) => flattenIgnoringEvents(left) ++ flattenIgnoringEvents(right)
+    case Product(left, right) => multiply(flattenIgnoringEvents(left), flattenIgnoringEvents(right))
+    case Skolemized(_, _, _, body) => flattenIgnoringEvents(body)
+    case Renamed(_, after) => flattenIgnoringEvents(after)
+    case MovedQuant(_, _, body) => flattenIgnoringEvents(body)
+  }
+}
+
 
 object RenameCNF extends CalculusRule {
+  type FVs = CoreCNF.FVs
+  type TyFVS = CoreCNF.TyFVS
   final val name : String = "cnf"
   final val inferenceStatus = SZS_EquiSatisfiable
-  type FVs = FullCNF.FVs
-  type TyFVS = FullCNF.TyFVS
 
   @inline
   final def canApply(l : Literal) : Boolean = FullCNF.canApply(l)
 
   final def canApply(cl: Clause): Boolean = cl.lits.exists(canApply)
 
-  final def apply(vargen : leo.modules.calculus.FreshVarGen, cashExtracts : mutable.Map[Term, (Term, Boolean, Boolean)], cl : Clause, THRESHHOLD : Int = 0)(implicit sig: Signature) : Seq[Clause] = {
-    val lits = cl.lits
-    val normLits = apply(vargen, cashExtracts, lits, THRESHHOLD)
-    normLits.map{ls => Clause(ls)}
-  }
+  final def withSteps(vargen: FreshVarGen, cashExtracts: mutable.Map[Term, (Term, Boolean, Boolean)],
+                      cl: Clause, threshold: Int = 0)(implicit sig: Signature): CoreCNF.CnfResolution =
+    CoreCNF(vargen, Some(CoreCNF.RenamingConfig(cashExtracts, threshold)), cl)
 
-  final def apply(vargen: leo.modules.calculus.FreshVarGen, cashExtracts : mutable.Map[Term, (Term, Boolean, Boolean)], l : Seq[Literal], THRESHHOLD : Int)(implicit sig: Signature): (Seq[Seq[Literal]]) = {
-    var acc : Seq[Seq[Literal]] = Seq(Seq())
-    val it : Iterator[Literal] = l.iterator
-    while(it.hasNext){
-      val nl = it.next()
-      apply(vargen, cashExtracts, nl, THRESHHOLD) match {
-        case Seq(Seq(lit)) => acc = acc.map{normLits => normLits :+ lit}
-        case norms =>  acc = multiply(acc, norms)
-      }
-    }
-    acc
-  }
+  final def apply(vargen: FreshVarGen, cashExtracts: mutable.Map[Term, (Term, Boolean, Boolean)],
+                  cl: Clause, THRESHHOLD: Int = 0)(implicit sig: Signature): Seq[Clause] =
+    apply(vargen, cashExtracts, cl.lits, THRESHHOLD).map(Clause(_))
 
-  final def apply(vargen: leo.modules.calculus.FreshVarGen, cashExtracts : mutable.Map[Term, (Term, Boolean, Boolean)], l : Literal,THRESHHOLD : Int)(implicit sig: Signature): Seq[Seq[Literal]] = apply0(vargen.existingVars, vargen.existingTyVars, vargen, cashExtracts, l, THRESHHOLD)
+  final def apply(vargen: FreshVarGen, cashExtracts: mutable.Map[Term, (Term, Boolean, Boolean)],
+                  lits: Seq[Literal], THRESHHOLD: Int)(implicit sig: Signature): Seq[Seq[Literal]] =
+    CoreCNF.flattenIgnoringEvents(CoreCNF.buildFragment(vargen, Some(CoreCNF.RenamingConfig(cashExtracts, THRESHHOLD)), lits))
 
-  @inline
-  final private def apply0(fvs: FVs, tyFVs: TyFVS, vargen: leo.modules.calculus.FreshVarGen, cashExtracts : mutable.Map[Term, (Term, Boolean, Boolean)], l : Literal, THRESHHOLD : Int)(implicit sig: Signature): Seq[Seq[Literal]] = if(!l.equational){
-    if(FormulaRenaming.canApply(l, THRESHHOLD)) {
-      val (replLit, defl1, defl2) = FormulaRenaming.apply(l, cashExtracts)
-      if(defl1 == null && defl2 == null){
-        apply0(fvs, tyFVs, vargen, cashExtracts, replLit, THRESHHOLD)
-      } else {
-        assert(defl1 != null && defl2 != null, "Non consistent definition returend in formula renaming.")
-        apply0(fvs, tyFVs, vargen, cashExtracts, replLit, THRESHHOLD) ++ multiply(apply0(fvs, tyFVs, vargen, cashExtracts, defl1, THRESHHOLD), apply0(fvs, tyFVs, vargen, cashExtracts, defl2, THRESHHOLD))
-      }
-    } else {
-    l.left match {
-      case Not(t) => apply0(fvs, tyFVs, vargen, cashExtracts, Literal(t, !l.polarity), THRESHHOLD)
-      case &(lt,rt) if l.polarity => apply0(fvs, tyFVs, vargen, cashExtracts, Literal(lt,true), THRESHHOLD) ++ apply0(fvs, tyFVs, vargen, cashExtracts, Literal(rt,true), THRESHHOLD)
-      case &(lt,rt) if !l.polarity => multiply(apply0(fvs, tyFVs, vargen, cashExtracts, Literal(lt,false), THRESHHOLD), apply0(fvs, tyFVs, vargen, cashExtracts, Literal(rt, false), THRESHHOLD))
-      case |||(lt,rt) if l.polarity => multiply(apply0(fvs, tyFVs, vargen, cashExtracts, Literal(lt,true),THRESHHOLD), apply0(fvs, tyFVs, vargen, cashExtracts, Literal(rt, true),THRESHHOLD))
-      case |||(lt,rt) if !l.polarity => apply0(fvs, tyFVs, vargen, cashExtracts, Literal(lt,false),THRESHHOLD) ++ apply0(fvs, tyFVs, vargen, cashExtracts, Literal(rt,false),THRESHHOLD)
-      case Impl(lt,rt) if l.polarity => multiply(apply0(fvs, tyFVs, vargen, cashExtracts, Literal(lt,false),THRESHHOLD), apply0(fvs, tyFVs, vargen, cashExtracts, Literal(rt, true),THRESHHOLD))
-      case Impl(lt,rt) if !l.polarity => apply0(fvs, tyFVs, vargen, cashExtracts, Literal(lt,true),THRESHHOLD) ++ apply0(fvs, tyFVs, vargen, cashExtracts, Literal(rt,false),THRESHHOLD)
-      case Forall(a@(ty :::> t)) if l.polarity => val v = vargen.next(ty); apply0(v +: fvs, tyFVs, vargen, cashExtracts, Literal(Term.mkTermApp(a, Term.mkBound(v._2, v._1)).betaNormalize.etaExpand, true),THRESHHOLD)
-      case Forall(a@(ty :::> t)) if !l.polarity => val sko = leo.modules.calculus.skTermDefined(a, fvs, tyFVs,true); apply0(fvs, tyFVs, vargen, cashExtracts, Literal(Term.mkTermApp(a, sko).betaNormalize.etaExpand, false),THRESHHOLD)
-      case Exists(a@(ty :::> t)) if l.polarity => val sko = leo.modules.calculus.skTermDefined(a, fvs, tyFVs,false); apply0(fvs, tyFVs, vargen, cashExtracts, Literal(Term.mkTermApp(a, sko).betaNormalize.etaExpand, true),THRESHHOLD)
-      case Exists(a@(ty :::> t)) if !l.polarity => val v = vargen.next(ty); apply0(v +: fvs, tyFVs, vargen, cashExtracts, Literal(Term.mkTermApp(a, Term.mkBound(v._2, v._1)).betaNormalize.etaExpand, false),THRESHHOLD)
-      case TyForall(a@TypeLambda(t)) if l.polarity => val ty = vargen.next(); apply0(fvs, ty +: tyFVs, vargen, cashExtracts, Literal(Term.mkTypeApp(a, Type.mkVarType(ty)).betaNormalize.etaExpand, true),THRESHHOLD)
-      case TyForall(a@TypeLambda(t)) if !l.polarity => val sko = leo.modules.calculus.skType(tyFVs); apply0(fvs, tyFVs, vargen, cashExtracts, Literal(Term.mkTypeApp(a, sko).betaNormalize.etaExpand, false),THRESHHOLD)
-      case _ => Seq(Seq(l))
-    }}
-  } else {
-    Seq(Seq(l))
-  }
+  final def apply(vargen: FreshVarGen, cashExtracts: mutable.Map[Term, (Term, Boolean, Boolean)],
+                  lit: Literal, THRESHHOLD: Int)(implicit sig: Signature): Seq[Seq[Literal]] =
+    apply(vargen, cashExtracts, Seq(lit), THRESHHOLD)
 
-  private[calculus] final def multiply[A](l : Seq[Seq[A]], r : Seq[Seq[A]]) : Seq[Seq[A]] = FullCNF.multiply(l,r)
+  private[calculus] def multiply[A](left: Seq[Seq[A]], right: Seq[Seq[A]]): Seq[Seq[A]] =
+    CoreCNF.multiply(left, right)
+
 }
 
 /**
   * Created by mwisnie on 4/4/16.
   */
 object FullCNF extends CalculusRule {
+  type FVs = CoreCNF.FVs
+  type TyFVS = CoreCNF.TyFVS
   final val name: String = "cnf"
   final val inferenceStatus = SZS_EquiSatisfiable
-  type FVs = Seq[(Int, Type)]
-  type TyFVS = Seq[Int]
+
 
   final def canApply(l: Literal): Boolean = if (!l.equational) {
     l.left match {
@@ -270,78 +632,21 @@ object FullCNF extends CalculusRule {
     false
   }
 
-  final def apply(vargen: leo.modules.calculus.FreshVarGen, cl: Clause)(implicit sig: Signature): Seq[Clause] = {
-    val lits = cl.lits
-    val normLits = apply(vargen, lits)
-    normLits.map{ls => Clause(ls)}
-  }
+  final def withSteps(vargen: FreshVarGen, cl: Clause)(implicit sig: Signature): CoreCNF.CnfResolution =
+    CoreCNF(vargen, None, cl)
 
-  final def apply(vargen: leo.modules.calculus.FreshVarGen, l : Seq[Literal])(implicit sig: Signature): (Seq[Seq[Literal]]) = {
-    var acc : Seq[Seq[Literal]] = Vector(Vector())
-    val it : Iterator[Literal] = l.iterator
-    while(it.hasNext){
-      val nl = it.next()
-      apply(vargen, nl) match {
-        case Seq(Seq(lit)) => acc = acc.map{normLits => normLits :+ lit}
-        case norms =>  acc = multiply(acc, norms)
-      }
-    }
-    acc
-  }
+  final def apply(vargen: FreshVarGen, cl: Clause)(implicit sig: Signature): Seq[Clause] =
+    apply(vargen, cl.lits).map(Clause(_))
 
-  final def apply(vargen: leo.modules.calculus.FreshVarGen, l : Literal)(implicit sig: Signature): Seq[Seq[Literal]] = apply0(vargen.existingVars, vargen.existingTyVars, vargen, l)
+  final def apply(vargen: FreshVarGen, lits: Seq[Literal])(implicit sig: Signature): Seq[Seq[Literal]] =
+    CoreCNF.flattenIgnoringEvents(CoreCNF.buildFragment(vargen, None, lits))
 
-  @inline
-  final private def apply0(fvs: FVs, tyFVs: TyFVS, vargen: leo.modules.calculus.FreshVarGen, l : Literal)(implicit sig: Signature): Seq[Seq[Literal]] = if(!l.equational){
-    l.left match {
-      case Not(t) => apply0(fvs, tyFVs, vargen, Literal(t, !l.polarity))
-      case &(lt,rt) if l.polarity => apply0(fvs, tyFVs, vargen, Literal(lt,true)) ++ apply0(fvs, tyFVs, vargen, Literal(rt,true))
-      case &(lt,rt) if !l.polarity => multiply(apply0(fvs, tyFVs, vargen, Literal(lt,false)), apply0(fvs, tyFVs, vargen, Literal(rt, false)))
-      case |||(lt,rt) if l.polarity => multiply(apply0(fvs, tyFVs, vargen, Literal(lt,true)), apply0(fvs, tyFVs, vargen, Literal(rt, true)))
-      case |||(lt,rt) if !l.polarity => apply0(fvs, tyFVs, vargen, Literal(lt,false)) ++ apply0(fvs, tyFVs, vargen, Literal(rt,false))
-      case Impl(lt,rt) if l.polarity => multiply(apply0(fvs, tyFVs, vargen, Literal(lt,false)), apply0(fvs, tyFVs, vargen, Literal(rt, true)))
-      case Impl(lt,rt) if !l.polarity => apply0(fvs, tyFVs, vargen, Literal(lt,true)) ++ apply0(fvs, tyFVs, vargen, Literal(rt,false))
-      case Forall(a@(ty :::> t)) if l.polarity =>
-        import leo.modules.HOLSignature.{o, LitTrue, LitFalse}
-        if (false /*ty == o*/) {
-          apply0(fvs, tyFVs, vargen, Literal(Term.mkTermApp(a, LitTrue).betaNormalize.etaExpand, true)) ++ apply0(fvs, tyFVs, vargen, Literal(Term.mkTermApp(a, LitFalse).betaNormalize.etaExpand, true))
-        } else {
-          val v = vargen.next(ty); apply0(v +: fvs, tyFVs, vargen, Literal(Term.mkTermApp(a, Term.mkBound(v._2, v._1)).betaNormalize.etaExpand, true))
-        }
+  final def apply(vargen: FreshVarGen, lit: Literal)(implicit sig: Signature): Seq[Seq[Literal]] =
+    apply(vargen, Seq(lit))
 
-      case Forall(a@(ty :::> t)) if !l.polarity => val sko = leo.modules.calculus.skTermDefined(a, fvs, tyFVs,true); apply0(fvs, tyFVs, vargen, Literal(Term.mkTermApp(a, sko).betaNormalize.etaExpand, false))
-      case Exists(a@(ty :::> t)) if l.polarity => val sko = leo.modules.calculus.skTermDefined(a, fvs, tyFVs,false); apply0(fvs, tyFVs, vargen, Literal(Term.mkTermApp(a, sko).betaNormalize.etaExpand, true))
-      case Exists(a@(ty :::> t)) if !l.polarity =>
-        import leo.modules.HOLSignature.{o, LitTrue, LitFalse}
-        if (false /*ty == o*/) {
-          apply0(fvs, tyFVs, vargen, Literal(Term.mkTermApp(a, LitTrue).betaNormalize.etaExpand, false)) ++ apply0(fvs, tyFVs, vargen, Literal(Term.mkTermApp(a, LitFalse).betaNormalize.etaExpand, false))
-        } else {
-          val v = vargen.next(ty); apply0(v +: fvs, tyFVs, vargen, Literal(Term.mkTermApp(a, Term.mkBound(v._2, v._1)).betaNormalize.etaExpand, false))
-        }
-
-      case TyForall(a@TypeLambda(t)) if l.polarity => val ty = vargen.next(); apply0(fvs, ty +: tyFVs, vargen, Literal(Term.mkTypeApp(a, Type.mkVarType(ty)).betaNormalize.etaExpand, true))
-      case TyForall(a@TypeLambda(t)) if !l.polarity => val sko = leo.modules.calculus.skType(tyFVs); apply0(fvs, tyFVs, vargen, Literal(Term.mkTypeApp(a, sko).betaNormalize.etaExpand, false))
-      case _ => Vector(Vector(l))
-    }
-  } else {
-    Vector(Vector(l))
-  }
-
-  private[calculus] final def multiply[A](l : Seq[Seq[A]], r : Seq[Seq[A]]) : Seq[Seq[A]] = {
-    var acc : Seq[Seq[A]] = Vector()
-    val itl = l.iterator
-    while(itl.hasNext) {
-      val llist = itl.next()
-      val itr = r.iterator
-      while(itr.hasNext){
-        val rlist = itr.next()
-        acc = acc :+ (llist ++ rlist)
-      }
-    }
-    acc
-  }
+  private[calculus] def multiply[A](left: Seq[Seq[A]], right: Seq[Seq[A]]): Seq[Seq[A]] =
+    CoreCNF.multiply(left, right)
 }
-
 
 object LiftEq extends CalculusRule {
   final val name = "lifteq"

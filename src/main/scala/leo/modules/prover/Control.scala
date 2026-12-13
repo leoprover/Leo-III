@@ -142,59 +142,72 @@ package inferenceControl {
     import leo.datastructures.ClauseAnnotation.InferredFrom
 
     final def cnf(cl : AnnotatedClause)(implicit state: LocalState): Set[AnnotatedClause] = {
-      if (state.runStrategy.renaming) cnf2(cl, state)
-      else cnf1(cl, state.signature)
-    }
+      val (cnfMode, cnfresult0) = if (state.runStrategy.renaming) {
+        val mode = RenameCNF
+        val cnfresult0 = RenameCNF.withSteps(leo.modules.calculus.freshVarGen(cl.cl), state.renamingCash, cl.cl)(using state.signature)
+        (mode, cnfresult0)
+      } else {
+        val mode = FullCNF
+        val cnfresult0 = FullCNF.withSteps(leo.modules.calculus.freshVarGen(cl.cl), cl.cl)(using state.signature)
+        (mode, cnfresult0)
+      }
 
-    private final def cnf1(cl: AnnotatedClause, sig: Signature): Set[AnnotatedClause] = {
-      Out.trace(s"Standard CNF of ${cl.pretty(sig)}")
-      val cnfresult0 = FullCNF(leo.modules.calculus.freshVarGen(cl.cl), cl.cl)(using sig)
-      if (CnfConj.canApply(cnfresult0)) {
-        // conjunction of all derived clauses
-        val (conjCl, cnfresult) = CnfConj(cnfresult0)
-        val conjResult = AnnotatedClause(conjCl, InferredFrom(FullCNF, cl), deleteProp(ClauseAnnotation.PropFullySimplified | ClauseAnnotation.PropShallowSimplified, cl.properties))
-        // individual clauses of the conjunction
-        val result = cnfresult.map { c => AnnotatedClause(c, InferredFrom(CnfConj, conjResult), conjResult.properties) }
-        Out.trace(s"CNF result:\n\t${result.map(_.pretty(sig)).mkString("\n\t")}")
-        result
-      } else if (cnfresult0.isEmpty) Set.empty
-      else {
-        if (cnfresult0.head == cl.cl) {
-          // no CNF step at all
-          Out.trace(s"CNF result:\n\t${cl.pretty(sig)}")
-          Set(cl)
-        } else {
-          // CNF resulted in only one clause
-          val result = AnnotatedClause(cnfresult0.head, InferredFrom(FullCNF, cl), deleteProp(ClauseAnnotation.PropFullySimplified | ClauseAnnotation.PropShallowSimplified, cl.properties))
-          Out.trace(s"CNF result:\n\t${result.pretty(sig)}")
-          Set(result)
+      if (cnfresult0.clauses.isEmpty) Set.empty
+      else if (cnfresult0.steps.isEmpty && cnfresult0.clauses == Seq(cl.cl)) {
+        // no CNF step at all
+        Out.trace(s"CNF result:\n\t${cl.pretty(state.signature)}")
+        Set(cl)
+      } else {
+        val nodes = scala.collection.mutable.ArrayBuffer(cl)
+        // annotate each explicit step with the correct parent
+        cnfresult0.steps.foreach { step =>
+          nodes += annotateCnfStep(step, state.signature, nodes(step.parent), cnfMode)
         }
+        // return only the final clauses
+        val result = cnfresult0.clauses.zip(cnfresult0.clauseParents).map { case (clause, parent) =>
+          val node = nodes(parent)
+          if (node.cl == clause) node
+          else AnnotatedClause(clause, InferredFrom(cnfMode, node), node.properties)
+        }.distinctBy(_.cl).toSet
+        Out.trace(s"CNF result:\n\t${result.map(_.pretty(state.signature)).mkString("\n\t")}")
+        result
       }
     }
 
-    private final def cnf2(cl: AnnotatedClause, s: GeneralState[AnnotatedClause]): Set[AnnotatedClause] = {
-      Out.trace(s"Rename CNF of ${cl.pretty(s.signature)}")
-      val cnfresult0 = RenameCNF.apply(leo.modules.calculus.freshVarGen(cl.cl), s.renamingCash, cl.cl)(using s.signature)
-      if (CnfConj.canApply(cnfresult0)) {
-        // conjunction of all derived clauses
-        val (conjCl, cnfresult) = CnfConj(cnfresult0)
-        val conjResult = AnnotatedClause(conjCl, InferredFrom(RenameCNF, cl), deleteProp(ClauseAnnotation.PropFullySimplified | ClauseAnnotation.PropShallowSimplified, cl.properties))
-        // individual clauses of the conjunction
-        val result = cnfresult.map { c => AnnotatedClause(c, InferredFrom(CnfConj, conjResult), conjResult.properties) } // TODO Definitions other way into the CNF.
-        Out.trace(s"CNF result:\n\t${result.map(_.pretty(s.signature)).mkString("\n\t")}")
-        result
-      } else if (cnfresult0.isEmpty) Set.empty
-      else {
-        if (cnfresult0.head == cl.cl) {
-          // no CNF step at all
-          Out.trace(s"CNF result:\n\t${cl.pretty(s.signature)}")
-          Set(cl)
-        } else {
-          // CNF resulted in only one clause
-          val result = AnnotatedClause(cnfresult0.head, InferredFrom(RenameCNF, cl), deleteProp(ClauseAnnotation.PropFullySimplified | ClauseAnnotation.PropShallowSimplified, cl.properties))
-          Out.trace(s"CNF result:\n\t${result.pretty(s.signature)}")
-          Set(result)
-        }
+    private def annotateCnfStep(step: CoreCNF.CnfStep, sig: Signature, last: AnnotatedClause, cnfKind: CalculusRule): AnnotatedClause = {
+
+      val properties: ClauseAnnotation.ClauseProp = deleteProp(ClauseAnnotation.PropFullySimplified | ClauseAnnotation.PropShallowSimplified, last.properties)
+      step match {
+        case CoreCNF.Projection(after, _, index, count) =>
+          val info = new leo.modules.output.Output {
+            def apply(): String = s"conjunct($index,$count)"
+          }
+          AnnotatedClause(after, InferredFrom(CnfConj, Seq((last, null)), Some(info)), properties)
+
+        case CoreCNF.Skolemization(after, _, data, pos) =>
+
+          val skInfo = leo.modules.output.ToTHF.skolem(data, pos)(using sig)
+
+          val annotation: ClauseAnnotation = data match {
+            case CoreCNF.TermSkolemData(skolem) =>
+              // construct the equality for the definition
+              val skDef: AnnotatedClause = {
+                val symbol = skolem.headSymbol
+                val key = Term.Symbol.unapply(symbol).get
+                val info = new leo.modules.output.Output {
+                  override def apply(): String =
+                    s"new_symbols(skolem,[${sig(key).name}])"
+                }
+                AnnotatedClause(Clause(Literal(symbol, sig(key)._defn, true)), Role_Definition, ClauseAnnotation.FromSystem("definition", Seq(last), Some(info)), ClauseAnnotation.PropNoProp)
+              }
+              InferredFrom(CnfSkolem, Seq((last, null), (skDef, null)), Some(skInfo))
+            case CoreCNF.TypeSkolemData(_, _) =>
+              InferredFrom(CnfSkolem, Seq((last, null)), Some(skInfo))
+          }
+          AnnotatedClause(after, annotation, properties)
+
+        case CoreCNF.CnfSegment(after, _) =>
+          AnnotatedClause(after, InferredFrom(cnfKind, last), properties)
       }
     }
 
