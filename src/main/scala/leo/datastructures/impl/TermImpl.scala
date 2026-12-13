@@ -170,6 +170,10 @@ protected[impl] final case class Root(hd: Head, args: Spine) extends TermImpl {
     case _ => args.fv
   }
   override lazy val tyFV: Set[Int] = args.tyFV union hd.ty.typeVars.map(BoundType.unapply(_).get)
+  override lazy val typeSymbols: Set[Signature.Key] = hd match {
+    case HeadClosure(_, _) => betaNormalize.typeSymbols
+    case _ => args.typeSymbols union hd.ty.symbols
+  }
   override def vars0(depth: Int): (Multiset[Int], Set[Int]) = hd match {
     case BoundIndex(_, idx) if idx > depth =>
       val argVars = args.vars0(depth)
@@ -362,6 +366,7 @@ protected[impl] case class Redex(body: Term, args: Spine) extends TermImpl {
   }
   lazy val fv: Set[(Int, Type)] = body.fv union args.fv
   lazy val tyFV: Set[Int] = body.tyFV union args.tyFV
+  lazy val typeSymbols: Set[Signature.Key] = body.typeSymbols union args.typeSymbols
   def vars0(depth: Int): (Multiset[Int], Set[Int]) = {
     val bodyVars0 = body.asInstanceOf[TermImpl].vars0(depth)
     val argsVars0 = args.vars0(depth)
@@ -453,6 +458,7 @@ protected[impl] case class TermAbstr(typ: Type, body: Term) extends TermImpl {
   lazy val ty: Type = typ ->: body.ty
   lazy val fv: Set[(Int, Type)] = body.fv.map{case (i,t) => (i-1,t)}.filter(_._1 > 0)
   lazy val tyFV: Set[Int] = typ.typeVars.map(BoundType.unapply(_).get) union body.tyFV
+  lazy val typeSymbols: Set[Signature.Key] = typ.symbols union body.typeSymbols
   def vars0(depth: Int): (Multiset[Int],Set[Int]) = body.asInstanceOf[TermImpl].vars0(depth+1)
   lazy val symbolMap: Map[Signature.Key, (Count, Depth)] = body.asInstanceOf[TermImpl].symbolMap.view.mapValues {case (c,d) => (c,d+1)}.toMap
   lazy val headSymbol = body.headSymbol
@@ -570,6 +576,7 @@ protected[impl] case class TypeAbstr(body: Term) extends TermImpl {
   lazy val ty: Type = mkPolyType(body.ty)
   lazy val fv: Set[(Int, Type)] = body.fv
   lazy val tyFV: Set[Int] = body.tyFV.map(_ - 1).filter(_ > 0)
+  lazy val typeSymbols: Set[Signature.Key] = body.typeSymbols
   def vars0(depth: Int): (Multiset[Int],Set[Int]) = body.asInstanceOf[TermImpl].vars0(depth)
   lazy val symbolMap: Map[Signature.Key, (Count, Depth)] = body.asInstanceOf[TermImpl].symbolMap.view.mapValues {case (c,d) => (c,d+1)}.toMap
   lazy val headSymbol = body.headSymbol
@@ -642,6 +649,7 @@ protected[impl] case class TermClos(term: Term, σ: (Subst, Subst)) extends Term
   final def ty = term.ty
   final def fv: Set[(Int, Type)] = betaNF.fv
   final def tyFV: Set[Int] = betaNF.tyFV
+  final def typeSymbols: Set[Signature.Key] = betaNF.typeSymbols
   def vars0(depth: Int): (Multiset[Int], Set[Int]) = betaNF.vars0(depth)
   final def symbolMap: Map[Signature.Key, (Count, Depth)] = betaNF.symbolMap
   final def headSymbol = betaNF.headSymbol
@@ -867,6 +875,7 @@ protected[impl] sealed abstract class Spine extends Pretty with Prettier {
   def length: Int
   def fv: Set[(Int, Type)]
   def tyFV: Set[Int]
+  def typeSymbols: Set[Signature.Key]
   def vars0(depth: Int): (Multiset[Int], Set[Int])
   def symbolMap: Map[Signature.Key, (Int, Int)]
   def asTerms: Seq[Either[Term, Type]]
@@ -919,6 +928,7 @@ protected[impl] case object SNil extends Spine {
   // Queries
   final val fv: Set[(Int, Type)] = Set.empty
   final val tyFV: Set[Int] = Set.empty
+  final val typeSymbols: Set[Signature.Key] = Set.empty
   def vars0(depth: Int): (Multiset[Int], Set[Int]) = (Multiset.empty, Set.empty)
   final val symbolMap: Map[Signature.Key, (Int, Int)] = Map.empty
   final val length = 0
@@ -988,6 +998,7 @@ protected[impl] case class App(hd: Term, tail: Spine) extends Spine {
   // Queries
   lazy val fv: Set[(Int, Type)] = hd.fv union tail.fv
   lazy val tyFV: Set[Int] = hd.tyFV union tail.tyFV
+  lazy val typeSymbols: Set[Signature.Key] = hd.typeSymbols union tail.typeSymbols
   def vars0(depth: Int): (Multiset[Int], Set[Int]) = {
     val headVars = hd.asInstanceOf[TermImpl].vars0(depth)
     val tailVars = tail.vars0(depth)
@@ -1067,6 +1078,7 @@ protected[impl] case class TyApp(hd: Type, tail: Spine) extends Spine {
   // Queries
   lazy val fv: Set[(Int, Type)] = tail.fv
   lazy val tyFV: Set[Int] = tail.tyFV union hd.typeVars.map(BoundType.unapply(_).get)
+  lazy val typeSymbols: Set[Signature.Key] = tail.typeSymbols union hd.symbols
   def vars0(depth: Int): (Multiset[Int], Set[Int]) = tail.vars0(depth)
   lazy val symbolMap: Map[Signature.Key, (Int, Int)] = tail.symbolMap
   lazy val length: Int = 1 + tail.length
@@ -1132,6 +1144,7 @@ protected[impl] case class SpineClos(sp: Spine, s: (Subst, Subst)) extends Spine
   // Queries
   lazy val fv: Set[(Int, Type)] = ???
   lazy val tyFV: Set[Int] = ???
+  lazy val typeSymbols: Set[Signature.Key] = normalize(s._1,s._2).typeSymbols
   def vars0(depth: Int): (Multiset[Int], Set[Int]) = ???
   lazy val symbolMap: Map[Signature.Key, (Int, Int)] = normalize(s._1,s._2).symbolMap
   lazy val length = sp.length

@@ -95,6 +95,8 @@ trait Term extends Pretty with Prettier {
 
   /** Multiset of all symbols contained within the term. */
   def symbols: Multiset[Signature.Key]
+  /** Type symbols occurring in subterm types, binder types and explicit type arguments. */
+  def typeSymbols: Set[Signature.Key]
   /** Multiset of all free variables contained within the term. */
   def vars: Multiset[Int]
   def headVars: Set[Int]

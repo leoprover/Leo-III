@@ -385,7 +385,7 @@ object SeqLoop {
     /////////////////////////////////////////
     // All finished, print result
     /////////////////////////////////////////
-    import leo.modules.{axiomsInProof, userSignatureToTPTP, symbolsInProof, definedSymbolsInProof, compressedProofOf, proofToTPTP, userDefinedSignatureAsString}
+    import leo.modules.{axiomsInProof, userSignatureToTPTP, symbolsInProof, typeSymbolsInProof, symbolsInProofAnnotations, definedSymbolsInProof, compressedProofOf, proofToTPTP, userDefinedSignatureAsString}
     import leo.modules.proof_object.CompressProof
 
     val time = System.currentTimeMillis() - startTime
@@ -477,7 +477,7 @@ object SeqLoop {
       try {
         val outputProof = if (Configuration.isSet("compressProof")) compressedProofOf(CompressProof.stdImportantInferences)(state.derivationClause.get)
         else proof
-        val signatureRoots = symbolsInProof(outputProof)
+        val signatureRoots = symbolsInProof(outputProof) ++ typeSymbolsInProof(outputProof) ++ symbolsInProofAnnotations(outputProof)
         val proofSignature = userSignatureToTPTP(signatureRoots, definedSymbolsInProof(outputProof))(using sig)
         val proofString = proofToTPTP(outputProof)
         val proofOutput: String = if (proofSignature.isEmpty) proofString else proofSignature + "\n" + proofString

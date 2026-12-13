@@ -126,8 +126,11 @@ package object modules {
       if (!visited.contains(sym)) {
         visited += sym
         val info = sig(sym)
+        if (info.hasType) {
+          (info._ty.symbols intersect sig.allUserConstants).foreach(saturate)
+        }
         if (info.hasDefn) {
-          val defnSymbols = info._defn.symbols.toSet intersect sig.allUserConstants
+          val defnSymbols = (info._defn.symbols.distinct ++ info._defn.typeSymbols) intersect sig.allUserConstants
           defnSymbols.foreach(saturate)
         }
       }
@@ -241,6 +244,23 @@ package object modules {
 
   final def symbolsInProof(p: Proof): Set[Signature.Key] = {
     p.flatMap(cl => cl.cl.lits.flatMap(l => l.left.symbols.distinct ++ l.right.symbols.distinct)).toSet
+  }
+
+  final def typeSymbolsInProof(proof: Proof): Set[Signature.Key] =
+    proof.iterator.flatMap { step =>
+      val binders = step.cl.implicitlyBound.iterator.flatMap { case (_, ty) => ty.symbols }
+      val literals = step.cl.lits.iterator.flatMap(lit => lit.left.typeSymbols ++ lit.right.typeSymbols)
+      binders ++ literals
+    }.toSet
+
+  final def symbolsInProofAnnotations(proof: Proof): Set[Signature.Key] = {
+    def outputs(annotation: ClauseAnnotation): Iterator[Output] = annotation match {
+      case ClauseAnnotation.InferredFrom(_, parents, info) => parents.iterator.map(_._2) ++ info.iterator
+      case ClauseAnnotation.CompressedRule(rules, underlying) => rules.iterator.map(_._2) ++ outputs(underlying)
+      case ClauseAnnotation.FromSystem(_, _, info) => info.iterator
+      case _ => Iterator.empty
+    }
+    proof.iterator.flatMap(step => outputs(step.annotation)).filter(_ != null).flatMap(_.referencedSymbols).toSet
   }
 
   /** Omit only definitions actually printed as proof formulas, not their dependencies. */

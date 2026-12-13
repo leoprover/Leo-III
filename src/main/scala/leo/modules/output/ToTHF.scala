@@ -222,6 +222,15 @@ object ToTHF {
     */
 
   final def apply(termsubst: Subst, typesubst: Subst, implicitlyBound: Seq[(Int, Type)], tyVars: Seq[Int])(implicit sig: Signature): Output = new Output {
+    override lazy val referencedSymbols: Set[Signature.Key] = {
+      val termReferences = implicitlyBound.iterator.map(_._1).filter(_ <= termsubst.length)
+        .map(termsubst.substBndIdx).collect { case TermFront(term) => term }
+        .flatMap(term => term.symbols.distinct ++ term.typeSymbols)
+      val typeReferences = (1 to typesubst.length).iterator.map(typesubst.substBndIdx)
+        .collect { case TypeFront(ty) => ty }.flatMap(_.symbols)
+      (termReferences ++ typeReferences).toSet
+    }
+
     override def apply(): String = {
       var sb = new StringBuilder
       if (termsubst.length > 0) {
@@ -280,6 +289,11 @@ object ToTHF {
     * TODO: Keep a snapshot at skolemization of variable context and use it for naming to avoid duplicate traversal
     */
   final def skolem(data: CoreCNF.SkolemData, binderPath: ClausePosition)(implicit sig: Signature): Output = new Output {
+    override lazy val referencedSymbols: Set[Signature.Key] = data match {
+      case CoreCNF.TermSkolemData(term) => term.symbols.distinct ++ term.typeSymbols
+      case CoreCNF.TypeSkolemData(ty, _) => ty.symbols
+    }
+
     override def apply(): String = {
       val parent = binderPath.cl
       require(binderPath.litIdx >= 0 && binderPath.litIdx < parent.lits.size, "Invalid Skolem binder literal index.")

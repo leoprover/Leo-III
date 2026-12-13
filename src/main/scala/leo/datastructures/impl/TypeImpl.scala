@@ -65,7 +65,7 @@ protected[datastructures] final case class GroundTypeNode(id: Signature.Key, arg
 
   // Queries on types
   lazy val typeVars: Set[Type] = args.flatMap(_.typeVars).toSet
-  def symbols: Set[Signature.Key] = Set(id)
+  def symbols: Set[Signature.Key] = args.iterator.flatMap(_.symbols).toSet + id
 
   def funDomainType: Option[Type] = None
   def codomainType: Type = this
