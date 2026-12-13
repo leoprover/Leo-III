@@ -385,7 +385,7 @@ object SeqLoop {
     /////////////////////////////////////////
     // All finished, print result
     /////////////////////////////////////////
-    import leo.modules.{axiomsInProof, userSignatureToTPTP, symbolsInProof, compressedProofOf, proofToTPTP, userDefinedSignatureAsString}
+    import leo.modules.{axiomsInProof, userSignatureToTPTP, symbolsInProof, typeSymbolsInProof, symbolsInProofAnnotations, definedSymbolsInProof, compressedProofOf, proofToTPTP, userDefinedSignatureAsString}
     import leo.modules.proof_object.CompressProof
 
     val time = System.currentTimeMillis() - startTime
@@ -475,9 +475,11 @@ object SeqLoop {
     /* Print proof object if possible and requested. */
     if (Configuration.PROOF_OBJECT && proof != null) {
       try {
-        val proofSignature = userSignatureToTPTP(symbolsInProof(proof))(using sig)
-        val proofString = if (Configuration.isSet("compressProof")) proofToTPTP(compressedProofOf(CompressProof.stdImportantInferences)(state.derivationClause.get))
-        else proofToTPTP(proof)
+        val outputProof = if (Configuration.isSet("compressProof")) compressedProofOf(CompressProof.stdImportantInferences)(state.derivationClause.get)
+        else proof
+        val signatureRoots = symbolsInProof(outputProof) ++ typeSymbolsInProof(outputProof) ++ symbolsInProofAnnotations(outputProof)
+        val proofSignature = userSignatureToTPTP(signatureRoots, definedSymbolsInProof(outputProof))(using sig)
+        val proofString = proofToTPTP(outputProof)
         val proofOutput: String = if (proofSignature.isEmpty) proofString else proofSignature + "\n" + proofString
         Out.output(SZSOutput(SZS_Refutation, Configuration.PROBLEMFILE, proofOutput))
       } catch {
