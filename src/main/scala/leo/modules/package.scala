@@ -138,7 +138,7 @@ package object modules {
     relevantSymbols ++ visited
   }
 
-  def userSignatureToTPTP(symbolsInProof: Set[Signature.Key])(implicit sig: Signature): String = {
+  def userSignatureToTPTP(symbolsInProof: Set[Signature.Key], definitionsInProof: Set[Signature.Key] = Set.empty)(implicit sig: Signature): String = {
     val sb: StringBuilder = new StringBuilder()
     /* start with user symbols that occur in the proof, plus type symbols */
     val relevantSymbols: Set[Signature.Key] = saturatedUserSignature(symbolsInProof)
@@ -155,8 +155,10 @@ package object modules {
       sb.append("\n")
     }
     // then print definitions
+    // Definitions of Skolem-function are required to be proof nodes
+    //  -> ensure they are not printed twice by excluding definitions in the proof
     otherSymbols.foreach { key =>
-      if (sig(key).hasDefn) {
+      if (sig(key).hasDefn && !definitionsInProof.contains(key)) {
         sb.append(ToTHF.definitionToTPTP(key))
         sb.append("\n")
       }
@@ -217,13 +219,21 @@ package object modules {
   final def proofToTPTP(proof: Proof)(implicit sig: Signature): String = {
     if (Configuration.isSet("DEBUG"))
       proof.map(_.pretty(sig)).mkString("\n")
-    else
-      proof.map(mkTPTP(_)(sig)).mkString("\n")
+    else {
+      def skolemParent(annotation: ClauseAnnotation): Option[Long] = annotation match {
+        case ClauseAnnotation.InferredFrom(leo.modules.calculus.CnfSkolem, parents, _) if parents.nonEmpty =>
+          Some(parents.head._1.id)
+        case ClauseAnnotation.CompressedRule(_, underlying) => skolemParent(underlying)
+        case _ => None
+      }
+      val skolemParents = proof.flatMap(cl => skolemParent(cl.annotation)).toSet
+      proof.map(cl => mkTPTP(cl, skolemParents.contains(cl.id))(sig)).mkString("\n")
+    }
   }
 
-  private def mkTPTP(cl : ClauseProxy)(sig: Signature) : String = {
+  private def mkTPTP(cl : ClauseProxy, uniqueBinderNames: Boolean)(sig: Signature) : String = {
     try{
-      ToTHF.withAnnotation(cl)(using sig)
+      ToTHF.withAnnotation(cl, uniqueBinderNames)(using sig)
     } catch {
       case e : Throwable => leo.Out.warn(s"Could not translate: ${cl.pretty}.\n Error: ${e.toString}"); cl.pretty
     }
@@ -232,6 +242,15 @@ package object modules {
   final def symbolsInProof(p: Proof): Set[Signature.Key] = {
     p.flatMap(cl => cl.cl.lits.flatMap(l => l.left.symbols.distinct ++ l.right.symbols.distinct)).toSet
   }
+
+  /** Omit only definitions actually printed as proof formulas, not their dependencies. */
+  final def definedSymbolsInProof(proof: Proof)(implicit sig: Signature): Set[Signature.Key] =
+    proof.iterator.filter(step => step.role == Role_Definition && Clause.unit(step.cl)).flatMap { step =>
+      val literal = step.cl.lits.head
+      if (!literal.equational || !literal.polarity) None
+      else Term.Symbol.unapply(literal.left).filter(key =>
+        sig(key).hasDefn && literal.right == sig(key)._defn)
+    }.toSet
 
   final def axiomsInProof(p: Proof): Set[ClauseProxy] = {
     p.filter(_.role == Role_Axiom).toSet
